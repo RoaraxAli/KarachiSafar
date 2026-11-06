@@ -1,11 +1,12 @@
 {
-  "version": "1.0.12",
-  "buildNumber": "13",
-  "apkUrl": "https://karachi-safar.vercel.app/apk/karachi-safar-arm64-v8a.apk",
+  "version": "1.0.15",
+  "buildNumber": "16",
+  "apkUrl": "http://20.15.201.126/apk/karachi-safar-universal.apk",
   "apkUrls": {
-    "arm64-v8a": "https://karachi-safar.vercel.app/apk/karachi-safar-arm64-v8a.apk",
-    "armeabi-v7a": "https://karachi-safar.vercel.app/apk/karachi-safar-armeabi-v7a.apk",
-    "x86_64": "https://karachi-safar.vercel.app/apk/karachi-safar-x86_64.apk"
+    "universal": "http://20.15.201.126/apk/karachi-safar-universal.apk",
+    "arm64-v8a": "http://20.15.201.126/apk/karachi-safar-universal.apk",
+    "armeabi-v7a": "http://20.15.201.126/apk/karachi-safar-universal.apk",
+    "x86_64": "http://20.15.201.126/apk/karachi-safar-universal.apk"
   },
-  "releaseNotes": "Properly signed build - reinstall once, then all future updates install directly from the app (no browser needed). Routes follow official corridors - stop offsets rebuilt, Green Line on BRT busway."
+  "releaseNotes": "Full-width input field with placeholder 'from my location'. Removed All Routes button."
 }

@@ -15,7 +15,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:open_filex/open_filex.dart';
 import 'transit_data.dart';
 
-const String webBaseUrl = 'https://karachi-safar.vercel.app';
+const String webBaseUrl = 'http://20.15.201.126';
 
 /// Road-following geometry per route (same data the website draws).
 /// { rid: { "p": [[lat,lng],...], "o": [offsetMeters,...] } }
@@ -45,6 +45,7 @@ double _haversineM(LatLng a, LatLng b) {
 }
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const KarachiSafarApp());
 }
 
@@ -646,36 +647,33 @@ class _MapHomePageState extends State<MapHomePage> {
                           ],
                         ),
                       ),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: _planFromMyLocation,
-                            icon: const Icon(Icons.near_me, size: 18),
-                            label: const Text('From My Location',
-                                style: TextStyle(fontSize: 13)),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.blue.shade700,
-                              foregroundColor: Colors.white,
-                              minimumSize: const Size(0, 44),
-                            ),
-                          ),
+                    TextField(
+                      readOnly: true,
+                      onTap: _planFromMyLocation,
+                      decoration: InputDecoration(
+                        hintText: 'from my location',
+                        hintStyle: TextStyle(
+                          color: Colors.grey.shade600,
+                          fontSize: 14,
                         ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: _showRoutePlanner,
-                            icon: const Icon(Icons.route, size: 18),
-                            label: const Text('All Routes',
-                                style: TextStyle(fontSize: 13)),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.grey.shade200,
-                              foregroundColor: Colors.black87,
-                              minimumSize: const Size(0, 44),
-                            ),
-                          ),
+                        prefixIcon: Icon(
+                          Icons.near_me,
+                          color: Colors.blue.shade700,
+                          size: 20,
                         ),
-                      ],
+                        filled: true,
+                        fillColor: Colors.grey.shade100,
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 12),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: Colors.grey.shade300),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: Colors.grey.shade300),
+                        ),
+                      ),
                     ),
                   ],
                 ),
