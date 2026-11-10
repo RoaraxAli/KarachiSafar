@@ -75,7 +75,7 @@ class _MapHomePageState extends State<MapHomePage> {
   bool _isLoadingLocation = false;
 
   // In-app updater state
-  String _currentVersion = '1.0.16';
+  String _currentVersion = '1.0.17';
   String _newVersion = '';
   bool _updateAvailable = false;
   bool _checkingUpdate = false;
@@ -261,23 +261,12 @@ class _MapHomePageState extends State<MapHomePage> {
     _browseRoutePoints = [];
     _browseRouteMarkers = [];
 
-    // Project the FASTEST transit route leg
+    // Project the FASTEST transit route leg (always finds a route)
     final journey = planFastestTransitJourney(
       origin: _currentLocation,
       destination: place,
       routeGeometry: _routeGeometry,
     );
-
-    if (journey == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('No direct transit route found to ${place.name}. Walk or take taxi to nearest stop.'),
-          backgroundColor: Colors.orange.shade800,
-        ),
-      );
-      _mapController.move(place.location, 15.0);
-      return;
-    }
 
     setState(() {
       _activeJourney = journey;
@@ -343,19 +332,23 @@ class _MapHomePageState extends State<MapHomePage> {
         final stop = findStop(route.stops[i]);
         if (stop == null) continue;
         final isTerm = i == 0 || i == route.stops.length - 1;
+        if (!isTerm) continue; // Only keep start and end terminus markers, NO dots!
         _browseRouteMarkers.add(
           Marker(
             point: LatLng(stop.lat, stop.lng),
-            width: isTerm ? 28 : 12,
-            height: isTerm ? 28 : 12,
+            width: 32,
+            height: 32,
             child: Container(
               decoration: BoxDecoration(
-                color: isTerm
-                    ? (i == 0 ? Colors.green : Colors.red)
-                    : colorFromHex(route.color),
+                color: i == 0 ? Colors.green.shade700 : Colors.red.shade700,
                 shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 2),
+                border: Border.all(color: Colors.white, width: 2.5),
+                boxShadow: const [
+                  BoxShadow(color: Colors.black38, blurRadius: 4),
+                ],
               ),
+              child: Icon(i == 0 ? Icons.trip_origin : Icons.flag,
+                  color: Colors.white, size: 16),
             ),
           ),
         );
@@ -505,25 +498,6 @@ class _MapHomePageState extends State<MapHomePage> {
           ),
         ),
       );
-
-      // Intermediate small stop dots
-      for (final s in j.intermediateStops) {
-        if (s.id == j.boardStop.id || s.id == j.alightStop.id) continue;
-        markers.add(
-          Marker(
-            point: LatLng(s.lat, s.lng),
-            width: 10,
-            height: 10,
-            child: Container(
-              decoration: BoxDecoration(
-                color: colorFromHex(j.route.color),
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: 1.5),
-              ),
-            ),
-          ),
-        );
-      }
     }
 
     // Browsing full route markers

@@ -29,3 +29,4 @@ dist-ssr
 # Android signing keys (do not commit)
 mobile-app/android/key.properties
 mobile-app/android/upload-keystore.jks
+*.jks
