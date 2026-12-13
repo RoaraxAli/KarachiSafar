@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_map/flutter_map.dart';
@@ -7,6 +8,7 @@ import 'package:latlong2/latlong.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:http/http.dart' as http;
 import 'package:dio/dio.dart';
 import 'package:path_provider/path_provider.dart';
@@ -16,7 +18,7 @@ import 'transit_data.dart';
 import 'places_data.dart';
 import 'transit_router.dart';
 
-const String webBaseUrl = 'http://20.15.201.126';
+const String webBaseUrl = 'http://84.12.151.204';
 
 Map<String, dynamic>? _routeGeometry;
 
@@ -85,7 +87,16 @@ class _MapHomePageState extends State<MapHomePage> {
   int _downloadProgress = 0;
 
   // Active Journey / Route state
-  TransitJourney? _activeJourney;
+  List<TransitJourney> _plannedJourneys = [];
+  int _selectedJourneyIndex = 0;
+  TransitJourney? get _activeJourney =>
+      _plannedJourneys.isNotEmpty && _selectedJourneyIndex < _plannedJourneys.length
+          ? _plannedJourneys[_selectedJourneyIndex]
+          : null;
+  LatLng? _customOrigin;
+  String _customOriginName = 'My Location';
+  String? _pickMode; // 'ORIGIN' or 'DEST'
+  LatLng get _effectiveOrigin => _customOrigin ?? _currentLocation;
   TransitRoute? _browseRoute;
   List<LatLng> _browseRoutePoints = [];
   List<Marker> _browseRouteMarkers = [];
@@ -93,9 +104,18 @@ class _MapHomePageState extends State<MapHomePage> {
   @override
   void initState() {
     super.initState();
+    _requestNotificationPermission();
     _checkLocationPermission();
     _checkForAppUpdate();
     _loadGeometry();
+  }
+
+  Future<void> _requestNotificationPermission() async {
+    try {
+      if (await Permission.notification.isDenied) {
+        await Permission.notification.request();
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadGeometry() async {
@@ -240,13 +260,54 @@ class _MapHomePageState extends State<MapHomePage> {
 
   // ---------- Navigation / Destination Planning ----------
 
+  void _openOriginSearch() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => DestinationSearchSheet(
+        userLocation: _effectiveOrigin,
+        title: 'Choose Starting Point',
+        showGpsOption: true,
+        onUseGps: () {
+          Navigator.pop(context);
+          setState(() {
+            _customOrigin = null;
+            _customOriginName = 'My Location';
+          });
+          if (_activeJourney != null) {
+            _planJourneyToPlace(_activeJourney!.destination);
+          }
+        },
+        onPickOnMap: () {
+          Navigator.pop(context);
+          setState(() => _pickMode = 'ORIGIN');
+        },
+        onSelectPlace: (place) {
+          Navigator.pop(context);
+          setState(() {
+            _customOrigin = place.location;
+            _customOriginName = place.name;
+          });
+          if (_activeJourney != null) {
+            _planJourneyToPlace(_activeJourney!.destination);
+          }
+        },
+      ),
+    );
+  }
+
   void _openDestinationSearch() {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (_) => DestinationSearchSheet(
-        userLocation: _currentLocation,
+        userLocation: _effectiveOrigin,
+        onPickOnMap: () {
+          Navigator.pop(context);
+          setState(() => _pickMode = 'DEST');
+        },
         onSelectPlace: (place) {
           Navigator.pop(context);
           _planJourneyToPlace(place);
@@ -256,40 +317,45 @@ class _MapHomePageState extends State<MapHomePage> {
   }
 
   void _planJourneyToPlace(KarachiPlace place) {
-    // Clear any full route browsing state
     _browseRoute = null;
     _browseRoutePoints = [];
     _browseRouteMarkers = [];
 
-    // Project the FASTEST transit route leg (always finds a route)
-    final journey = planFastestTransitJourney(
-      origin: _currentLocation,
+    final journeys = planTransitJourneys(
+      origin: _effectiveOrigin,
+      originName: _customOriginName,
       destination: place,
       routeGeometry: _routeGeometry,
     );
 
     setState(() {
-      _activeJourney = journey;
+      _plannedJourneys = journeys;
+      _selectedJourneyIndex = 0;
     });
 
-    // Fit camera to ONLY this journey (not the whole route corridor!)
-    final allPoints = <LatLng>[
-      _currentLocation,
-      ...journey.legPolyline,
-      place.location,
-    ];
+    if (journeys.isNotEmpty) {
+      _fitCameraToJourney(journeys.first);
+    }
+  }
 
+  void _fitCameraToJourney(TransitJourney journey) {
+    final allPoints = <LatLng>[
+      journey.origin,
+      for (final leg in journey.legs) ...leg.polyline,
+      journey.destination.location,
+    ];
     if (allPoints.length >= 2) {
       final bounds = LatLngBounds.fromPoints(allPoints);
       _mapController.fitCamera(
-        CameraFit.bounds(bounds: bounds, padding: const EdgeInsets.all(55)),
+        CameraFit.bounds(bounds: bounds, padding: const EdgeInsets.all(60)),
       );
     }
   }
 
   void _clearActiveJourney() {
     setState(() {
-      _activeJourney = null;
+      _plannedJourneys = [];
+      _selectedJourneyIndex = 0;
     });
   }
 
@@ -309,7 +375,8 @@ class _MapHomePageState extends State<MapHomePage> {
 
   void _browseFullRoute(TransitRoute route, {TransitStop? focusStop}) {
     setState(() {
-      _activeJourney = null;
+      _plannedJourneys = [];
+      _selectedJourneyIndex = 0;
       _browseRoute = route;
       _browseRoutePoints = [];
       _browseRouteMarkers = [];
@@ -508,41 +575,44 @@ class _MapHomePageState extends State<MapHomePage> {
 
     if (_activeJourney != null) {
       final j = _activeJourney!;
-      final routeColor = colorFromHex(j.route.color);
-
-      // Walk to boarding stop (light blue)
-      polylines.add(
-        Polyline(
-          points: j.walkOriginPolyline,
-          strokeWidth: 4.0,
-          color: Colors.blue.shade400,
-        ),
-      );
-
-      // Transit ride leg (vibrant solid with casing)
-      polylines.add(
-        Polyline(
-          points: j.legPolyline,
-          strokeWidth: 8.0,
-          color: routeColor.withOpacity(0.35),
-        ),
-      );
-      polylines.add(
-        Polyline(
-          points: j.legPolyline,
-          strokeWidth: 5.0,
-          color: routeColor,
-        ),
-      );
-
-      // Walk to destination (orange)
-      polylines.add(
-        Polyline(
-          points: j.walkDestPolyline,
-          strokeWidth: 4.0,
-          color: Colors.amber.shade800,
-        ),
-      );
+      for (final leg in j.legs) {
+        if (leg.polyline.length < 2) continue;
+        if (leg.mode == 'WALK') {
+          polylines.add(
+            Polyline(
+              points: leg.polyline,
+              strokeWidth: 4.0,
+              color: Colors.blueGrey.shade500,
+              pattern: StrokePattern.dashed(segments: const [8, 6]),
+            ),
+          );
+        } else if (leg.mode == 'BYKEA') {
+          polylines.add(
+            Polyline(
+              points: leg.polyline,
+              strokeWidth: 4.5,
+              color: const Color(0xFF059669),
+              pattern: StrokePattern.dashed(segments: const [8, 6]),
+            ),
+          );
+        } else {
+          final routeColor = colorFromHex(leg.route?.color ?? '#1565C0');
+          polylines.add(
+            Polyline(
+              points: leg.polyline,
+              strokeWidth: 8.5,
+              color: routeColor.withOpacity(0.32),
+            ),
+          );
+          polylines.add(
+            Polyline(
+              points: leg.polyline,
+              strokeWidth: 5.0,
+              color: routeColor,
+            ),
+          );
+        }
+      }
     } else if (_browseRoute != null && _browseRoutePoints.isNotEmpty) {
       final color = colorFromHex(_browseRoute!.color);
       polylines.add(
@@ -566,6 +636,32 @@ class _MapHomePageState extends State<MapHomePage> {
       options: MapOptions(
         initialCenter: _currentLocation,
         initialZoom: 13.0,
+        onTap: (_, point) async {
+          if (_pickMode == null) return;
+          final mode = _pickMode!;
+          setState(() => _pickMode = null);
+          final label = await reverseGeocodeKarachi(point);
+          if (!mounted) return;
+          if (mode == 'ORIGIN') {
+            setState(() {
+              _customOrigin = point;
+              _customOriginName = label;
+            });
+            if (_activeJourney != null) {
+              _planJourneyToPlace(_activeJourney!.destination);
+            }
+          } else {
+            _planJourneyToPlace(KarachiPlace(
+              id: 'pin-${point.latitude.toStringAsFixed(5)}',
+              name: label,
+              category: 'landmark',
+              area: 'Pinned on Map',
+              lat: point.latitude,
+              lng: point.longitude,
+              address: label,
+            ));
+          }
+        },
       ),
       children: [
         TileLayer(
@@ -613,7 +709,18 @@ class _MapHomePageState extends State<MapHomePage> {
         color: const Color(0xFF2E7D32),
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: _isDownloading ? null : _downloadUpdate,
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => AppUpdateScreen(
+                  currentVersion: _currentVersion,
+                  latestVersion: _newVersion,
+                  updateUrl: _updateUrl,
+                ),
+              ),
+            );
+          },
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             child: Column(
@@ -760,95 +867,178 @@ class _MapHomePageState extends State<MapHomePage> {
       );
     }
 
-    // Default: Full-Width Search Input Field
+    // Pin-on-Map banner
+    if (_pickMode != null) {
+      return Positioned(
+        bottom: 24,
+        left: 14,
+        right: 14,
+        child: Card(
+          color: const Color(0xFF0F172A),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Row(
+              children: [
+                const Icon(Icons.touch_app, color: Colors.white),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Tap anywhere on map to set ${_pickMode == 'ORIGIN' ? 'Starting Point' : 'Destination'}',
+                    style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => setState(() => _pickMode = null),
+                  child: const Text('Cancel', style: TextStyle(color: Colors.amber)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // Default: Origin + Destination Search Card
     return Positioned(
-      bottom: 24,
+      bottom: 20,
       left: 14,
       right: 14,
       child: Card(
         elevation: 6,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(16),
-          onTap: _openDestinationSearch,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            child: Row(
-              children: [
-                const Icon(Icons.search, color: Color(0xFF1565C0), size: 24),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: _openOriginSearch,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  child: Row(
                     children: [
-                      const Text(
-                        'from my location',
-                        style: TextStyle(
-                          color: Colors.black87,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w500,
+                      const Icon(Icons.my_location, color: Color(0xFF059669), size: 18),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'From: $_customOriginName',
+                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.black87),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      Text(
-                        'Search destination (Numaish, KFC, Clifton...)',
-                        style: TextStyle(
-                          color: Colors.grey.shade600,
-                          fontSize: 12,
+                      const Text('Change', style: TextStyle(fontSize: 11, color: Color(0xFF1565C0), fontWeight: FontWeight.bold)),
+                    ],
+                  ),
+                ),
+              ),
+              const Divider(height: 6),
+              InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: _openDestinationSearch,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.search, color: Color(0xFF1565C0), size: 22),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Where to? (KFC, pump, school, block...)',
+                          style: TextStyle(color: Colors.grey.shade700, fontSize: 13.5, fontWeight: FontWeight.w500),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: Colors.blue.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const Text(
+                          'Go',
+                          style: TextStyle(color: Color(0xFF1565C0), fontSize: 12, fontWeight: FontWeight.bold),
                         ),
                       ),
                     ],
                   ),
                 ),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: Colors.blue.shade50,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Text(
-                    'Where to?',
-                    style: TextStyle(
-                      color: Color(0xFF1565C0),
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
     );
   }
 
-  // Floating Projected Journey Card
+  // Floating Projected Journey Card (Fastest + Cheapest + Multi-Leg Breakdown)
   Widget _buildJourneyCard(TransitJourney j) {
     final routeColor = colorFromHex(j.route.color);
+    final badgeText = j.tag == 'FASTEST_AND_CHEAPEST'
+        ? '⚡ Fastest & 💰 Cheapest'
+        : j.tag == 'FASTEST'
+            ? '⚡ Fastest'
+            : j.tag == 'CHEAPEST'
+                ? '💰 Cheapest'
+                : j.transferCount == 0
+                    ? 'Direct'
+                    : '1 Transfer';
 
     return Card(
       elevation: 8,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       child: Padding(
-        padding: const EdgeInsets.all(14.0),
+        padding: const EdgeInsets.all(13.0),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Top Bar: Route info + Close
+            if (_plannedJourneys.length > 1) ...[
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: List.generate(_plannedJourneys.length, (idx) {
+                    final item = _plannedJourneys[idx];
+                    final sel = idx == _selectedJourneyIndex;
+                    final label = item.tag == 'FASTEST'
+                        ? '⚡ Fastest'
+                        : item.tag == 'CHEAPEST'
+                            ? '💰 Cheapest'
+                            : item.route.code;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6, bottom: 8),
+                      child: ChoiceChip(
+                        label: Text(
+                          '$label · ${item.estimatedMinutes}m · Rs ${item.fareRs}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: sel ? Colors.white : Colors.black87,
+                          ),
+                        ),
+                        selected: sel,
+                        selectedColor: const Color(0xFF1565C0),
+                        onSelected: (_) {
+                          setState(() => _selectedJourneyIndex = idx);
+                          _fitCameraToJourney(item);
+                        },
+                      ),
+                    );
+                  }),
+                ),
+              ),
+            ],
             Row(
               children: [
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   decoration: BoxDecoration(
                     color: routeColor,
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text(
-                    j.route.code,
+                    badgeText,
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 11,
@@ -862,19 +1052,16 @@ class _MapHomePageState extends State<MapHomePage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        j.route.name,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14,
-                        ),
+                        j.destination.name,
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                         overflow: TextOverflow.ellipsis,
                       ),
                       Text(
-                        '~${j.estimatedMinutes} mins · ${(j.totalDistanceMeters / 1000).toStringAsFixed(1)} km · Rs. ${j.fareRs}',
+                        '${j.estimatedMinutes} min · Rs ${j.fareRs} · ${(j.totalDistanceMeters / 1000).toStringAsFixed(1)} km',
                         style: TextStyle(
-                          fontSize: 11,
-                          color: Colors.grey.shade700,
-                          fontWeight: FontWeight.w500,
+                          fontSize: 11.5,
+                          color: Colors.green.shade800,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                     ],
@@ -886,106 +1073,42 @@ class _MapHomePageState extends State<MapHomePage> {
                 ),
               ],
             ),
-            const Divider(height: 16),
-            // Step 1: Walk to Boarding
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Icon(Icons.directions_walk,
-                    size: 18, color: Colors.blueGrey),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text.rich(
-                    TextSpan(
-                      children: [
-                        const TextSpan(
-                            text: 'Walk ',
-                            style: TextStyle(color: Colors.black87)),
-                        TextSpan(
-                          text: '${j.walkToBoardMeters.round()}m',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        const TextSpan(text: ' to '),
-                        TextSpan(
-                          text: j.boardStop.name,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: Color(0xFF00C853),
+            const Divider(height: 12),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 150),
+              child: SingleChildScrollView(
+                child: Column(
+                  children: j.legs.map((leg) {
+                    IconData icon = Icons.directions_bus;
+                    Color iconColor = colorFromHex(leg.route?.color ?? '#1565C0');
+                    if (leg.mode == 'WALK') {
+                      icon = Icons.directions_walk;
+                      iconColor = Colors.blueGrey;
+                    } else if (leg.mode == 'BYKEA') {
+                      icon = Icons.two_wheeler;
+                      iconColor = const Color(0xFF059669);
+                    } else if (leg.mode == 'BRT') {
+                      icon = Icons.directions_transit;
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 5),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(icon, size: 17, color: iconColor),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              leg.instruction,
+                              style: const TextStyle(fontSize: 12, color: Colors.black87, height: 1.3),
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
-                    style: const TextStyle(fontSize: 12),
-                  ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
                 ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            // Step 2: Bus Ride
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(Icons.directions_bus, size: 18, color: routeColor),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text.rich(
-                    TextSpan(
-                      children: [
-                        const TextSpan(text: 'Ride for '),
-                        TextSpan(
-                          text: '${j.stopsCount} stops',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        const TextSpan(text: ' on '),
-                        TextSpan(
-                          text: j.route.name,
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: routeColor,
-                          ),
-                        ),
-                      ],
-                    ),
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            // Step 3: Alight & Walk to Destination
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Icon(Icons.place, size: 18, color: Colors.red),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text.rich(
-                    TextSpan(
-                      children: [
-                        const TextSpan(text: 'Alight at '),
-                        TextSpan(
-                          text: j.alightStop.name,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: Color(0xFF1976D2),
-                          ),
-                        ),
-                        const TextSpan(text: ' · Walk '),
-                        TextSpan(
-                          text: '${j.walkToDestMeters.round()}m',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        const TextSpan(text: ' to '),
-                        TextSpan(
-                          text: j.destination.name,
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                      ],
-                    ),
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ],
+              ),
             ),
           ],
         ),
@@ -1064,35 +1187,48 @@ class _MapHomePageState extends State<MapHomePage> {
             },
           ),
           const Divider(),
-          if (_updateAvailable)
-            ListTile(
-              leading: const Icon(Icons.system_update, color: Colors.green),
-              title: const Text(
-                'Update Available',
-                style: TextStyle(
-                    color: Colors.green, fontWeight: FontWeight.bold),
-              ),
-              subtitle: Text(_updateStatus.isEmpty
-                  ? 'v$_newVersion tap to download & install'
-                  : _updateStatus),
-              onTap: () {
-                Navigator.pop(context);
-                _downloadUpdate();
-              },
-            )
-          else
-            ListTile(
-              leading: const Icon(Icons.system_update_alt),
-              title: const Text('Check for Updates'),
-              subtitle: Text(_checkingUpdate ? 'Checking...' : 'v$_currentVersion (Up to date)'),
-              onTap: () {
-                Navigator.pop(context);
-                _checkForAppUpdate();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Checking for updates...')),
-                );
-              },
+          ListTile(
+            leading: Icon(
+              Icons.system_update_alt,
+              color: _updateAvailable ? Colors.green : const Color(0xFF1565C0),
             ),
+            title: Text(
+              _updateAvailable ? 'Update Available (v$_newVersion)' : 'Check for Updates',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: _updateAvailable ? Colors.green : null,
+              ),
+            ),
+            subtitle: Text(
+              _updateAvailable
+                  ? 'Tap to open download & install page'
+                  : 'Current: v$_currentVersion Â· Tap to check',
+            ),
+            trailing: _updateAvailable
+                ? Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.green,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Text('NEW', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                  )
+                : null,
+            onTap: () {
+              Navigator.pop(context);
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => AppUpdateScreen(
+                    currentVersion: _currentVersion,
+                    latestVersion: _newVersion,
+                    updateUrl: _updateUrl,
+                    initialCheck: true,
+                  ),
+                ),
+              );
+            },
+          ),
           const Divider(),
           const ListTile(
             leading: Icon(Icons.info_outline),
@@ -1111,11 +1247,19 @@ class _MapHomePageState extends State<MapHomePage> {
 
 class DestinationSearchSheet extends StatefulWidget {
   final LatLng userLocation;
+  final String title;
+  final bool showGpsOption;
+  final VoidCallback? onUseGps;
+  final VoidCallback? onPickOnMap;
   final void Function(KarachiPlace place) onSelectPlace;
 
   const DestinationSearchSheet({
     super.key,
     required this.userLocation,
+    this.title = 'Where to?',
+    this.showGpsOption = false,
+    this.onUseGps,
+    this.onPickOnMap,
     required this.onSelectPlace,
   });
 
@@ -1133,6 +1277,7 @@ class _DestinationSearchSheetState extends State<DestinationSearchSheet> {
   final categories = [
     ('all', 'All Places', Icons.explore),
     ('fast_food', '🍔 KFC & Food', Icons.fastfood),
+    ('fuel', '⛽ Petrol Pumps', Icons.local_gas_station),
     ('hospital', '🏥 Hospitals', Icons.local_hospital),
     ('school', '🎓 Schools & Unis', Icons.school),
     ('beach', '🏖️ Beaches & Parks', Icons.beach_access),
@@ -1200,6 +1345,8 @@ class _DestinationSearchSheetState extends State<DestinationSearchSheet> {
     switch (cat) {
       case 'fast_food':
         return Icons.fastfood;
+      case 'fuel':
+        return Icons.local_gas_station;
       case 'hospital':
         return Icons.local_hospital;
       case 'school':
@@ -1220,6 +1367,8 @@ class _DestinationSearchSheetState extends State<DestinationSearchSheet> {
     switch (cat) {
       case 'fast_food':
         return Colors.orange.shade700;
+      case 'fuel':
+        return Colors.amber.shade800;
       case 'hospital':
         return Colors.red.shade600;
       case 'school':
@@ -1264,9 +1413,9 @@ class _DestinationSearchSheetState extends State<DestinationSearchSheet> {
               children: [
                 const Icon(Icons.near_me, color: Color(0xFF1565C0)),
                 const SizedBox(width: 8),
-                const Text(
-                  'Where to?',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                Text(
+                  widget.title,
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                 ),
                 const Spacer(),
                 IconButton(
@@ -1310,6 +1459,32 @@ class _DestinationSearchSheetState extends State<DestinationSearchSheet> {
               onChanged: _performSearch,
             ),
           ),
+          if (widget.showGpsOption || widget.onPickOnMap != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+              child: Row(
+                children: [
+                  if (widget.showGpsOption && widget.onUseGps != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: widget.onUseGps,
+                        icon: const Icon(Icons.my_location, size: 16),
+                        label: const Text('Use My GPS', style: TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                  if (widget.showGpsOption && widget.onPickOnMap != null)
+                    const SizedBox(width: 8),
+                  if (widget.onPickOnMap != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: widget.onPickOnMap,
+                        icon: const Icon(Icons.push_pin_outlined, size: 16),
+                        label: const Text('Pin on Map', style: TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           // Category chips filter
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
@@ -1514,6 +1689,596 @@ class _RouteListSheetState extends State<RouteListSheet> {
               },
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+// ====================================================================
+// DEDICATED IN-APP UPDATER SCREEN (Crash Protected & Persistent APK Cache)
+// ====================================================================
+
+class AppUpdateScreen extends StatefulWidget {
+  final String currentVersion;
+  final String latestVersion;
+  final String updateUrl;
+  final String releaseNotes;
+  final bool initialCheck;
+
+  const AppUpdateScreen({
+    super.key,
+    required this.currentVersion,
+    this.latestVersion = '',
+    this.updateUrl = '',
+    this.releaseNotes = '',
+    this.initialCheck = false,
+  });
+
+  @override
+  State<AppUpdateScreen> createState() => _AppUpdateScreenState();
+}
+
+class _AppUpdateScreenState extends State<AppUpdateScreen> {
+  late String _currentVersion;
+  String _latestVersion = '';
+  String _updateUrl = '';
+  String _releaseNotes = '';
+  bool _isChecking = false;
+  bool _isDownloading = false;
+  int _downloadProgress = 0;
+  String _downloadedMb = '';
+  String _totalMb = '';
+  String _statusMessage = '';
+  bool _isDownloaded = false;
+  String? _downloadedFilePath;
+  bool _notificationGranted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _currentVersion = widget.currentVersion;
+    _latestVersion = widget.latestVersion;
+    _updateUrl = widget.updateUrl;
+    _releaseNotes = widget.releaseNotes;
+
+    _checkNotificationStatus();
+    _checkExistingDownloadedApk();
+
+    if (widget.initialCheck || _latestVersion.isEmpty) {
+      _checkForUpdate();
+    }
+  }
+
+  Future<void> _checkNotificationStatus() async {
+    try {
+      final status = await Permission.notification.status;
+      if (mounted) {
+        setState(() {
+          _notificationGranted = status.isGranted;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _requestNotificationPermission() async {
+    try {
+      final res = await Permission.notification.request();
+      if (res.isPermanentlyDenied) {
+        await openAppSettings();
+      }
+      _checkNotificationStatus();
+    } catch (_) {}
+  }
+
+  Future<void> _checkExistingDownloadedApk() async {
+    try {
+      final dir = await getExternalStorageDirectory() ??
+          await getApplicationDocumentsDirectory();
+      final targetVersion =
+          _latestVersion.isNotEmpty ? _latestVersion : _currentVersion;
+      final file = File('${dir.path}/karachi_safar_v$targetVersion.apk');
+      if (await file.exists()) {
+        final size = await file.length();
+        if (size > 5 * 1024 * 1024) {
+          if (mounted) {
+            setState(() {
+              _downloadedFilePath = file.path;
+              _isDownloaded = true;
+              _downloadProgress = 100;
+              _statusMessage =
+                  'APK is already saved on your phone (${(size / (1024 * 1024)).toStringAsFixed(1)} MB). Ready to install!';
+            });
+          }
+          return;
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _checkForUpdate() async {
+    if (_isChecking) return;
+    setState(() {
+      _isChecking = true;
+      _statusMessage = 'Connecting to server...';
+    });
+
+    try {
+      final res = await http.get(Uri.parse(
+          '$webBaseUrl/version.json?t=${DateTime.now().millisecondsSinceEpoch}'));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        final serverVersion = data['version'].toString();
+        final apk = data['apkUrl'] ?? '$webBaseUrl/apk/karachi-safar-universal.apk';
+        final notes = data['releaseNotes'] ?? '';
+
+        setState(() {
+          _latestVersion = serverVersion;
+          _updateUrl = apk;
+          _releaseNotes = notes;
+          _isChecking = false;
+        });
+
+        await _checkExistingDownloadedApk();
+
+        if (!_isDownloaded) {
+          final isNew = _compareVersions(_currentVersion, serverVersion) < 0;
+          setState(() {
+            _statusMessage = isNew
+                ? 'Update v$serverVersion is available to download!'
+                : 'Your app is completely up to date.';
+          });
+        }
+      } else {
+        setState(() {
+          _isChecking = false;
+          _statusMessage = 'Server error (HTTP ${res.statusCode})';
+        });
+      }
+    } catch (e) {
+      setState(() {
+        _isChecking = false;
+        _statusMessage = 'Could not reach update server.';
+      });
+    }
+  }
+
+  int _compareVersions(String v1, String v2) {
+    try {
+      final p1 = v1.split('.').map(int.parse).toList();
+      final p2 = v2.split('.').map(int.parse).toList();
+      for (int i = 0; i < 3; i++) {
+        final a = i < p1.length ? p1[i] : 0;
+        final b = i < p2.length ? p2[i] : 0;
+        if (a < b) return -1;
+        if (a > b) return 1;
+      }
+    } catch (_) {}
+    return v1.compareTo(v2);
+  }
+
+  Future<void> _startDownload() async {
+    if (_updateUrl.isEmpty || _isDownloading) return;
+
+    setState(() {
+      _isDownloading = true;
+      _downloadProgress = 0;
+      _statusMessage = 'Starting download...';
+    });
+
+    try {
+      final dir = await getExternalStorageDirectory() ??
+          await getApplicationDocumentsDirectory();
+      final targetVersion =
+          _latestVersion.isNotEmpty ? _latestVersion : 'latest';
+      final filePath = '${dir.path}/karachi_safar_v$targetVersion.apk';
+
+      // Remove any partial file first
+      final f = File(filePath);
+      if (await f.exists()) {
+        await f.delete();
+      }
+
+      final dio = Dio();
+      await dio.download(
+        _updateUrl,
+        filePath,
+        onReceiveProgress: (received, total) {
+          if (total > 0 && mounted) {
+            final pct = ((received / total) * 100).toInt();
+            setState(() {
+              _downloadProgress = pct;
+              _downloadedMb = (received / (1024 * 1024)).toStringAsFixed(1);
+              _totalMb = (total / (1024 * 1024)).toStringAsFixed(1);
+              _statusMessage = 'Downloading update ($pct%)...';
+            });
+          }
+        },
+      );
+
+      final downloaded = File(filePath);
+      if (await downloaded.exists() && (await downloaded.length()) > 5 * 1024 * 1024) {
+        if (mounted) {
+          setState(() {
+            _isDownloading = false;
+            _isDownloaded = true;
+            _downloadProgress = 100;
+            _downloadedFilePath = filePath;
+            _statusMessage =
+                'Download completed! APK file is safely saved on your device.';
+          });
+        }
+      } else {
+        throw Exception('Download was incomplete');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isDownloading = false;
+          _statusMessage = 'Download failed. Tap retry or use browser download.';
+        });
+      }
+    }
+  }
+
+  Future<void> _installApk() async {
+    if (_downloadedFilePath == null) return;
+    final file = File(_downloadedFilePath!);
+    if (!file.existsSync()) {
+      setState(() {
+        _isDownloaded = false;
+        _statusMessage = 'APK file not found. Please re-download.';
+      });
+      return;
+    }
+
+    setState(() {
+      _statusMessage = 'Opening Android installer...';
+    });
+
+    try {
+      final result = await OpenFilex.open(_downloadedFilePath!);
+      if (result.type != ResultType.done && mounted) {
+        setState(() {
+          _statusMessage =
+              'Installer closed. If blocked: In Settings > Apps > Karachi Safar, enable "Install unknown apps", then tap Install Update again without redownloading.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Could not open package installer. Tap "Browser Download".';
+        });
+      }
+    }
+  }
+
+  Future<void> _launchBrowserDownload() async {
+    final url = _updateUrl.isNotEmpty
+        ? _updateUrl
+        : '$webBaseUrl/apk/karachi-safar-universal.apk';
+    try {
+      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isNewAvailable = _latestVersion.isNotEmpty &&
+        _compareVersions(_currentVersion, _latestVersion) < 0;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Check for Updates'),
+        backgroundColor: const Color(0xFF1565C0),
+        foregroundColor: Colors.white,
+        actions: [
+          IconButton(
+            icon: _isChecking
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh),
+            onPressed: _isChecking ? null : _checkForUpdate,
+            tooltip: 'Check now',
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16.0),
+        children: [
+          // Header card
+          Card(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            elevation: 2,
+            child: Padding(
+              padding: const EdgeInsets.all(16.0),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.asset(
+                      'assets/bus_logo.png',
+                      width: 54,
+                      height: 54,
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Karachi Safar',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          'Installed Version: v$_currentVersion',
+                          style: const TextStyle(fontSize: 13, color: Colors.grey),
+                        ),
+                        if (_latestVersion.isNotEmpty)
+                          Text(
+                            'Latest on Server: v$_latestVersion',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: isNewAvailable ? Colors.green : Colors.blueGrey,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (isNewAvailable)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.green,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Text(
+                        'NEW',
+                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 11),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
+
+          // Notification Settings Card
+          Card(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+            color: _notificationGranted ? const Color(0xFFF0FDF4) : const Color(0xFFFFFBEB),
+            elevation: 1,
+            child: Padding(
+              padding: const EdgeInsets.all(14.0),
+              child: Row(
+                children: [
+                  Icon(
+                    _notificationGranted ? Icons.notifications_active : Icons.notifications_off,
+                    color: _notificationGranted ? Colors.green : Colors.orange,
+                    size: 26,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _notificationGranted ? 'Notifications Allowed' : 'Notifications Blocked',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                            color: _notificationGranted ? Colors.green[800] : Colors.orange[900],
+                          ),
+                        ),
+                        Text(
+                          _notificationGranted
+                              ? 'You will receive arrival & update notifications.'
+                              : 'Tap to allow notifications in phone settings.',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: _notificationGranted ? Colors.green[700] : Colors.orange[800],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _requestNotificationPermission,
+                    child: Text(_notificationGranted ? 'Settings' : 'Enable'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 14),
+
+          // Status & Progress Card
+          Card(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            elevation: 2,
+            child: Padding(
+              padding: const EdgeInsets.all(16.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        _isDownloaded
+                            ? Icons.check_circle
+                            : (_isDownloading ? Icons.cloud_download : Icons.info_outline),
+                        color: _isDownloaded ? Colors.green : const Color(0xFF1565C0),
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      const Text(
+                        'Update Status',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    _statusMessage.isNotEmpty
+                        ? _statusMessage
+                        : (_isChecking
+                            ? 'Checking for updates...'
+                            : (isNewAvailable
+                                ? 'Update v$_latestVersion is ready to download.'
+                                : 'Your app is on the latest version.')),
+                    style: const TextStyle(fontSize: 13, height: 1.4),
+                  ),
+
+                  // Progress bar when downloading
+                  if (_isDownloading) ...[
+                    const SizedBox(height: 14),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: LinearProgressIndicator(
+                        value: _downloadProgress / 100.0,
+                        minHeight: 8,
+                        backgroundColor: Colors.blue.withOpacity(0.15),
+                        valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF1565C0)),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('Progress: $_downloadProgress%',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                        if (_downloadedMb.isNotEmpty && _totalMb.isNotEmpty)
+                          Text('$_downloadedMb MB / $_totalMb MB',
+                              style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                      ],
+                    ),
+                  ],
+
+                  const SizedBox(height: 18),
+
+                  // Action Buttons:
+                  // 1. If ALREADY DOWNLOADED -> Big prominent "Install Update Now" button!
+                  if (_isDownloaded) ...[
+                    SizedBox(
+                      width: double.infinity,
+                      height: 48,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.green,
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        onPressed: _installApk,
+                        icon: const Icon(Icons.install_mobile),
+                        label: const Text('Install Update Now',
+                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.blue.withOpacity(0.08),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Text(
+                        'Tip: If your phone blocks the install or crashes, the APK file remains safely saved! You do NOT need to redownload. Simply tap "Install Update Now" again after allowing unknown apps.',
+                        style: TextStyle(fontSize: 11, color: Color(0xFF1565C0), height: 1.3),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _startDownload,
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: const Text('Re-download', style: TextStyle(fontSize: 12)),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _launchBrowserDownload,
+                            icon: const Icon(Icons.open_in_browser, size: 16),
+                            label: const Text('Browser Link', style: TextStyle(fontSize: 12)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ]
+                  // 2. If NOT DOWNLOADED & NEW VERSION AVAILABLE -> "Download Update" button!
+                  else if (isNewAvailable || _latestVersion.isNotEmpty) ...[
+                    SizedBox(
+                      width: double.infinity,
+                      height: 48,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF1565C0),
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        onPressed: _isDownloading ? null : _startDownload,
+                        icon: const Icon(Icons.download),
+                        label: Text(
+                          _isDownloading ? 'Downloading ($_downloadProgress%)...' : 'Download Update',
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Center(
+                      child: TextButton.icon(
+                        onPressed: _launchBrowserDownload,
+                        icon: const Icon(Icons.open_in_browser, size: 16),
+                        label: const Text('Download via Web Browser instead'),
+                      ),
+                    ),
+                  ]
+                  // 3. Up to date
+                  else ...[
+                    SizedBox(
+                      width: double.infinity,
+                      height: 44,
+                      child: OutlinedButton.icon(
+                        onPressed: _isChecking ? null : _checkForUpdate,
+                        icon: const Icon(Icons.search),
+                        label: const Text('Check Again'),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+
+          if (_releaseNotes.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Card(
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              child: Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('What\'s New in this Update',
+                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                    const SizedBox(height: 8),
+                    Text(_releaseNotes, style: const TextStyle(fontSize: 13, height: 1.4)),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

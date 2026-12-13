@@ -1,12 +1,12 @@
 {
-  "version": "1.0.17",
-  "buildNumber": "18",
-  "apkUrl": "http://20.15.201.126/apk/karachi-safar-universal.apk",
+  "version": "1.0.19",
+  "buildNumber": "20",
+  "apkUrl": "http://84.12.151.204/apk/karachi-safar-universal.apk",
   "apkUrls": {
-    "universal": "http://20.15.201.126/apk/karachi-safar-universal.apk",
-    "arm64-v8a": "http://20.15.201.126/apk/karachi-safar-universal.apk",
-    "armeabi-v7a": "http://20.15.201.126/apk/karachi-safar-universal.apk",
-    "x86_64": "http://20.15.201.126/apk/karachi-safar-universal.apk"
+    "universal": "http://84.12.151.204/apk/karachi-safar-universal.apk",
+    "arm64-v8a": "http://84.12.151.204/apk/karachi-safar-universal.apk",
+    "armeabi-v7a": "http://84.12.151.204/apk/karachi-safar-universal.apk",
+    "x86_64": "http://84.12.151.204/apk/karachi-safar-universal.apk"
   },
-  "releaseNotes": "Fixed route visualization: road-following sliced corridors with no scattered dots."
+  "releaseNotes": "Fixed all 33 route geometries, added Karachi-wide place search, GPS & map pin, Fastest/Cheapest fares, Walk/Bykea legs, and BRT station rules."
 }

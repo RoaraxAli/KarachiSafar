@@ -819,6 +819,60 @@ final List<KarachiPlace> curatedKarachiPlaces = [
     address: 'Abdullah Haroon Road, Saddar',
   ),
   const KarachiPlace(
+    id: 'pso-nursery',
+    name: 'PSO Petrol Pump - Nursery',
+    category: 'fuel',
+    area: 'PECHS Block 6',
+    lat: 24.8613,
+    lng: 67.0664,
+    address: 'Shahrah-e-Faisal, Nursery',
+  ),
+  const KarachiPlace(
+    id: 'pso-saddar',
+    name: 'PSO Petrol Pump - Saddar',
+    category: 'fuel',
+    area: 'Saddar',
+    lat: 24.8712,
+    lng: 67.0340,
+    address: 'M.A. Jinnah Road, Parsi Colony',
+  ),
+  const KarachiPlace(
+    id: 'pso-gulshan',
+    name: 'PSO Petrol Pump - Gulshan',
+    category: 'fuel',
+    area: 'Gulshan-e-Iqbal',
+    lat: 24.9278,
+    lng: 67.0899,
+    address: 'Block 3, Gulshan-e-Iqbal',
+  ),
+  const KarachiPlace(
+    id: 'shell-clifton',
+    name: 'Shell Petrol Pump - Clifton',
+    category: 'fuel',
+    area: 'Clifton',
+    lat: 24.8327,
+    lng: 67.0352,
+    address: 'Teen Talwar, Clifton',
+  ),
+  const KarachiPlace(
+    id: 'total-jauhar',
+    name: 'Total Parco Petrol Pump - Jauhar',
+    category: 'fuel',
+    area: 'Gulistan-e-Jauhar',
+    lat: 24.9108,
+    lng: 67.1296,
+    address: 'Jauhar Chowrangi Road',
+  ),
+  const KarachiPlace(
+    id: 'pso-malir',
+    name: 'PSO Petrol Pump - Malir Halt',
+    category: 'fuel',
+    area: 'Malir',
+    lat: 24.8868,
+    lng: 67.1715,
+    address: 'Shahrah-e-Faisal, Malir Halt',
+  ),
+  const KarachiPlace(
     id: 'jama-cloth-market',
     name: 'Jama Cloth Market',
     category: 'mall',
@@ -864,6 +918,7 @@ List<({KarachiPlace place, double distanceMeters})> searchKarachiPlaces({
   final isHospital = q.contains('hosp') || q.contains('clinic') || q.contains('medical') || q.contains('doctor');
   final isSchool = q.contains('school') || q.contains('college') || q.contains('grammar') || q.contains('campus');
   final isBeach = q.contains('beach') || q.contains('sea') || q.contains('park');
+  final isFuel = q.contains('petrol') || q.contains('pump') || q.contains('gas') || q.contains('fuel') || q.contains('pso') || q.contains('shell') || q.contains('total');
 
   for (final p in all) {
     if (filterCategory != null && filterCategory != 'all' && p.category != filterCategory) {
@@ -888,6 +943,8 @@ List<({KarachiPlace place, double distanceMeters})> searchKarachiPlaces({
         matched = true;
       } else if (isBeach && p.category == 'beach') {
         matched = true;
+      } else if (isFuel && p.category == 'fuel') {
+        matched = true;
       }
     }
 
@@ -902,31 +959,78 @@ List<({KarachiPlace place, double distanceMeters})> searchKarachiPlaces({
   return matches;
 }
 
-/// Fallback online search via OSM Nominatim in Karachi bounding box
+/// Online search via Photon + OSM Nominatim across full Greater Karachi bbox
 Future<List<({KarachiPlace place, double distanceMeters})>> searchOnlineNominatim({
   required String query,
   required LatLng userLocation,
 }) async {
-  if (query.trim().length < 2) return [];
-  try {
-    final cleanQ = Uri.encodeComponent('${query.trim()} Karachi');
-    final uri = Uri.parse(
-        'https://nominatim.openstreetmap.org/search?q=$cleanQ&format=json&bounded=1&viewbox=66.8,24.7,67.3,25.2&limit=8');
-    final response = await http.get(
-      uri,
-      headers: {'User-Agent': 'KarachiSafarMobileApp/1.0.16 (contact: roaraxali@github)'},
-    ).timeout(const Duration(seconds: 4));
+  final q = query.trim();
+  if (q.length < 2) return [];
+  final results = <({KarachiPlace place, double distanceMeters})>[];
+  final seen = <String>{};
 
-    if (response.statusCode == 200) {
-      final list = json.decode(response.body) as List<dynamic>;
-      final results = <({KarachiPlace place, double distanceMeters})>[];
+  void addItem(KarachiPlace place) {
+    if (place.lat < 24.70 || place.lat > 25.25 || place.lng < 66.65 || place.lng > 67.60) return;
+    final k = '${place.name.toLowerCase()}-${place.lat.toStringAsFixed(3)}-${place.lng.toStringAsFixed(3)}';
+    if (seen.contains(k)) return;
+    seen.add(k);
+    results.add((place: place, distanceMeters: _calcDistance(userLocation, place.location)));
+  }
+
+  try {
+    final photonUri = Uri.parse(
+      'https://photon.komoot.io/api/?q=${Uri.encodeComponent('$q Karachi')}&lat=${userLocation.latitude}&lon=${userLocation.longitude}&limit=8',
+    );
+    final nomUri = Uri.parse(
+      'https://nominatim.openstreetmap.org/search?q=${Uri.encodeComponent('$q, Karachi')}&format=json&bounded=1&viewbox=66.65,24.70,67.60,25.25&limit=6',
+    );
+
+    final responses = await Future.wait([
+      http.get(photonUri, headers: {'User-Agent': 'KarachiSafarMobileApp/1.0.19'}).timeout(const Duration(seconds: 4)).catchError((_) => http.Response('', 500)),
+      http.get(nomUri, headers: {'User-Agent': 'KarachiSafarMobileApp/1.0.19'}).timeout(const Duration(seconds: 4)).catchError((_) => http.Response('', 500)),
+    ]);
+
+    if (responses[0].statusCode == 200) {
+      final decoded = json.decode(responses[0].body) as Map<String, dynamic>;
+      final feats = (decoded['features'] as List<dynamic>? ?? []);
+      for (final f in feats) {
+        final coords = f['geometry']?['coordinates'] as List<dynamic>?;
+        if (coords == null || coords.length < 2) continue;
+        final lon = (coords[0] as num).toDouble();
+        final lat = (coords[1] as num).toDouble();
+        final props = (f['properties'] as Map<String, dynamic>? ?? {});
+        final name = (props['name'] ?? props['street'] ?? props['district'] ?? q).toString();
+        final area = [props['street'], props['district'], props['city']]
+            .where((e) => e != null && e.toString().isNotEmpty)
+            .join(', ');
+        final osmVal = (props['osm_value'] ?? '').toString().toLowerCase();
+        String cat = 'landmark';
+        if (osmVal.contains('hospital') || osmVal.contains('clinic')) cat = 'hospital';
+        else if (osmVal.contains('fuel')) cat = 'fuel';
+        else if (osmVal.contains('fast_food') || osmVal.contains('restaurant')) cat = 'fast_food';
+        else if (osmVal.contains('school') || osmVal.contains('university') || osmVal.contains('college')) cat = 'school';
+        else if (osmVal.contains('mall')) cat = 'mall';
+
+        addItem(KarachiPlace(
+          id: 'ph-${props['osm_id'] ?? '$lat,$lon'}',
+          name: name,
+          category: cat,
+          area: area.isEmpty ? 'Karachi' : area,
+          lat: lat,
+          lng: lon,
+          address: area.isEmpty ? 'Karachi' : area,
+        ));
+      }
+    }
+
+    if (responses[1].statusCode == 200) {
+      final list = json.decode(responses[1].body) as List<dynamic>;
       for (final item in list) {
         final displayName = (item['display_name'] as String? ?? '').split(',').take(3).join(', ');
         final lat = double.tryParse(item['lat']?.toString() ?? '') ?? 0.0;
         final lon = double.tryParse(item['lon']?.toString() ?? '') ?? 0.0;
         if (lat == 0.0 || lon == 0.0) continue;
-
-        final place = KarachiPlace(
+        addItem(KarachiPlace(
           id: 'osm-${item['osm_id'] ?? item['place_id']}',
           name: item['name'] != null && (item['name'] as String).isNotEmpty
               ? item['name'] as String
@@ -936,15 +1040,33 @@ Future<List<({KarachiPlace place, double distanceMeters})>> searchOnlineNominati
           lat: lat,
           lng: lon,
           address: displayName,
-        );
-        final dist = _calcDistance(userLocation, place.location);
-        results.add((place: place, distanceMeters: dist));
+        ));
       }
-      results.sort((a, b) => a.distanceMeters.compareTo(b.distanceMeters));
-      return results;
     }
-  } catch (_) {
-    // Network / timeout -> fallback to offline curated places
-  }
-  return [];
+  } catch (_) {}
+
+  results.sort((a, b) => a.distanceMeters.compareTo(b.distanceMeters));
+  return results.take(12).toList();
+}
+
+Future<String> reverseGeocodeKarachi(LatLng pos) async {
+  try {
+    final uri = Uri.parse(
+      'https://nominatim.openstreetmap.org/reverse?lat=${pos.latitude}&lon=${pos.longitude}&format=json&zoom=17',
+    );
+    final res = await http.get(uri, headers: {'User-Agent': 'KarachiSafarMobileApp/1.0.19'}).timeout(const Duration(seconds: 4));
+    if (res.statusCode == 200) {
+      final data = json.decode(res.body) as Map<String, dynamic>;
+      final addr = (data['address'] as Map<String, dynamic>? ?? {});
+      final parts = [
+        addr['road'] ?? addr['neighbourhood'] ?? addr['suburb'],
+        addr['city_district'] ?? addr['town'] ?? addr['suburb'],
+      ].where((e) => e != null && e.toString().isNotEmpty).toList();
+      if (parts.isNotEmpty) return parts.join(', ');
+      if (data['display_name'] != null) {
+        return data['display_name'].toString().split(',').take(2).join(', ');
+      }
+    }
+  } catch (_) {}
+  return 'Pinned (${pos.latitude.toStringAsFixed(4)}, ${pos.longitude.toStringAsFixed(4)})';
 }

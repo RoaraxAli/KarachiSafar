@@ -6,6 +6,17 @@ export type TransitMode =
   | 'WALK'
   | 'BYKEA';
 
+export interface JourneyEndpoint {
+  id: string;
+  stopId?: string;
+  name: string;
+  area?: string;
+  lat: number;
+  lng: number;
+  isCurrentLocation?: boolean;
+  isMapPin?: boolean;
+}
+
 export interface TransitStop {
   id: string;
   name: string;
@@ -57,8 +68,10 @@ export interface TripPlan {
   id: string;
   title: string;
   urduTitle: string;
-  tag: 'FASTEST' | 'DIRECT' | 'RECOMMENDED';
+  tag: 'FASTEST_AND_CHEAPEST' | 'FASTEST' | 'CHEAPEST' | 'DIRECT' | 'RECOMMENDED';
   tagUrdu: string;
+  isFastest?: boolean;
+  isCheapest?: boolean;
   totalDurationMinutes: number;
   totalFarePKR: number;
   totalDistanceKm: number;
@@ -69,6 +82,7 @@ export interface TripPlan {
     mode: TransitMode;
     label: string;
     duration: number;
+    farePKR: number;
     color: string;
     icon: string;
   }[];

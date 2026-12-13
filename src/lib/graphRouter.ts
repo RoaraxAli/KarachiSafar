@@ -1,31 +1,34 @@
 import { STOPS, ROUTES, getStop } from '../data/transitData';
 import { ROAD_POLYLINES, ROUTE_STOP_OFFSETS } from '../data/roadPolylines';
-import type { TransitStop, TransitRoute, TripPlan, TripLeg, TransitMode } from '../types/transit';
+import type {
+  TransitStop,
+  TransitRoute,
+  TripPlan,
+  TripLeg,
+  TransitMode,
+  JourneyEndpoint,
+} from '../types/transit';
 
-// ==========================================
-// CONSTANTS & TRANSIT PERFORMANCE MODEL
-// ==========================================
 export const MODE_SPEEDS: Record<TransitMode, number> = {
-  BRT: 42,        // Dedicated grade-separated rapid transit corridor
-  EV_BUS: 26,     // Electric transit bus
-  RED_BUS: 25,    // Peoples Red Bus
-  LOCAL_BUS: 24,  // Standard city transit
-  WALK: 4.8,      // 80 meters/min walking speed
-  BYKEA: 32,      // Motorbike ride-hailing
+  BRT: 40,       // Dedicated grade-separated rapid transit corridor
+  EV_BUS: 26,    // Peoples Electric Bus
+  RED_BUS: 25,   // Peoples Red Bus
+  LOCAL_BUS: 23, // Local Minibuses & Coaches
+  WALK: 4.8,     // ~80 meters/min walking
+  BYKEA: 32,     // Motorbike first/last mile
 };
 
 export const MODE_WAIT_TIMES: Record<TransitMode, number> = {
   BRT: 2.5,
   LOCAL_BUS: 3.0,
   RED_BUS: 6.0,
-  EV_BUS: 8.0,
+  EV_BUS: 7.5,
   WALK: 0.0,
   BYKEA: 3.5,
 };
 
-// ==========================================
-// HAVERSINE DISTANCE HELPER
-// ==========================================
+export const MAX_WALK_METERS = 900;
+
 export function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -44,8 +47,59 @@ export function calculateDistanceMeters(lat1: number, lon1: number, lat2: number
   return Math.round(calculateDistanceKm(lat1, lon1, lat2, lon2) * 1000);
 }
 
-// Find nearby stops with adaptive radius
-export function findNearbyStops(lat: number, lng: number, maxDistanceMeters = 1800): { stop: TransitStop; distanceMeters: number }[] {
+export function calculatePolylineKm(poly: [number, number][]): number {
+  if (poly.length < 2) return 0;
+  let km = 0;
+  for (let i = 1; i < poly.length; i++) {
+    km += calculateDistanceKm(poly[i - 1][0], poly[i - 1][1], poly[i][0], poly[i][1]);
+  }
+  return km;
+}
+
+export function calculateBykeaFarePKR(distKm: number): number {
+  if (distKm <= 0.4) return 50;
+  return Math.max(60, Math.round((50 + distKm * 28) / 10) * 10);
+}
+
+export function calculateTransitFarePKR(
+  route: TransitRoute,
+  startIndex: number,
+  endIndex: number,
+  rideKm: number
+): number {
+  // Green Line BRT: Rs 15 minimum (1 station), +Rs 5 per 2 stations, max Rs 55
+  // Matches: 1 station = Rs 15; Erum Shopping (#10) -> Numaish (#21) = 11 stations = Rs 40; full 21 hops = Rs 55
+  if (route.id === 'ORANGE-LINE-BRT') {
+    return 20;
+  }
+  if (route.category === 'BRT') {
+    const stationsTraveled = Math.max(1, Math.abs(endIndex - startIndex));
+    return Math.min(55, 15 + Math.floor(stationsTraveled / 2) * 5);
+  }
+
+  // Peoples Bus Service (Red Bus & EV Bus): Rs 80 up to 15 km, Rs 120 above 15 km
+  if (route.category === 'RED_BUS' || route.category === 'EV_BUS') {
+    return rideKm > 15.0 ? 120 : 80;
+  }
+
+  // Local minibuses & coaches: stage/distance-based Rs 40-100
+  const minFare = typeof route.fare === 'number' ? route.fare : route.fare.min;
+  const maxFare = typeof route.fare === 'number' ? route.fare : route.fare.max;
+  let est = 40;
+  if (rideKm <= 5) est = 40;
+  else if (rideKm <= 10) est = 50;
+  else if (rideKm <= 16) est = 60;
+  else if (rideKm <= 22) est = 80;
+  else est = 100;
+
+  return Math.max(minFare, Math.min(maxFare, est));
+}
+
+export function findNearbyStops(
+  lat: number,
+  lng: number,
+  maxDistanceMeters = 2500
+): { stop: TransitStop; distanceMeters: number }[] {
   const results: { stop: TransitStop; distanceMeters: number }[] = [];
   for (const stop of Object.values(STOPS)) {
     const dist = calculateDistanceMeters(lat, lng, stop.lat, stop.lng);
@@ -56,25 +110,28 @@ export function findNearbyStops(lat: number, lng: number, maxDistanceMeters = 18
   return results.sort((a, b) => a.distanceMeters - b.distanceMeters);
 }
 
-export function findClosestStop(lat: number, lng: number): { stop: TransitStop; distanceMeters: number } {
-  let closest: TransitStop = Object.values(STOPS)[0];
-  let minDistance = Infinity;
-
-  for (const stop of Object.values(STOPS)) {
-    const dist = calculateDistanceMeters(lat, lng, stop.lat, stop.lng);
-    if (dist < minDistance) {
-      minDistance = dist;
-      closest = stop;
-    }
-  }
-
-  return { stop: closest, distanceMeters: minDistance };
+export function findClosestStops(lat: number, lng: number, limit = 5): { stop: TransitStop; distanceMeters: number }[] {
+  return Object.values(STOPS)
+    .map((stop) => ({
+      stop,
+      distanceMeters: calculateDistanceMeters(lat, lng, stop.lat, stop.lng),
+    }))
+    .sort((a, b) => a.distanceMeters - b.distanceMeters)
+    .slice(0, limit);
 }
 
-// ==========================================
-// BIDIRECTIONAL ROUTE LEG BUILDER
-// Supports both forward (0 -> n) and reverse (n -> 0) travel
-// ==========================================
+function endpointToStop(ep: JourneyEndpoint): TransitStop {
+  if (ep.stopId && STOPS[ep.stopId]) return STOPS[ep.stopId];
+  return {
+    id: ep.id,
+    name: ep.name,
+    urduName: ep.name,
+    lat: ep.lat,
+    lng: ep.lng,
+    area: ep.area || 'Karachi',
+  };
+}
+
 function buildTransitLeg(
   route: TransitRoute,
   fromStop: TransitStop,
@@ -83,29 +140,17 @@ function buildTransitLeg(
   endIndex: number
 ): TripLeg {
   const intermediateStops: TransitStop[] = [];
-  let totalDistKm = 0;
-  let prevStop: TransitStop = fromStop;
-
   const step = startIndex < endIndex ? 1 : -1;
   const isForward = step > 0;
 
   for (let i = startIndex + step; isForward ? i <= endIndex : i >= endIndex; i += step) {
     const stopId = route.stops[i];
     const stop = getStop(stopId);
-    if (stop) {
-      if (isForward ? i < endIndex : i > endIndex) {
-        intermediateStops.push(stop);
-      }
-      totalDistKm += calculateDistanceKm(prevStop.lat, prevStop.lng, stop.lat, stop.lng);
-      prevStop = stop;
+    if (stop && (isForward ? i < endIndex : i > endIndex)) {
+      intermediateStops.push(stop);
     }
   }
 
-  // Extract the street-level road polyline for this leg from the pre-computed
-  // per-route road network. ROUTE_STOP_OFFSETS stores the exact vertex index of
-  // every stop, so we slice that continuous run instead of guessing with a
-  // nearest-coordinate search (which used to pick the wrong branch whenever a
-  // corridor doubled back near a station).
   let polyline: [number, number][] = [];
   const fullRoadPolyline = ROAD_POLYLINES[route.id];
   const stopOffsets = ROUTE_STOP_OFFSETS[route.id];
@@ -121,48 +166,38 @@ function buildTransitLeg(
             : fullRoadPolyline.slice(endVertex, startVertex + 1).slice().reverse();
       }
     }
-
-    // Legacy fallback for any route whose offsets are unavailable.
     if (polyline.length < 2) {
-      const d2 = (lat: number, lng: number, p: [number, number]) =>
-        (p[0] - lat) * (p[0] - lat) + (p[1] - lng) * (p[1] - lng);
-
-      let idx1 = 0;
-      let idx2 = 0;
-      let minD1 = Infinity;
-      let minD2 = Infinity;
-      for (let p = 0; p < fullRoadPolyline.length; p++) {
-        const e1 = d2(fromStop.lat, fromStop.lng, fullRoadPolyline[p]);
-        if (e1 < minD1) { minD1 = e1; idx1 = p; }
-        const e2 = d2(toStop.lat, toStop.lng, fullRoadPolyline[p]);
-        if (e2 < minD2) { minD2 = e2; idx2 = p; }
-      }
-
-      if (idx1 <= idx2) {
-        polyline = fullRoadPolyline.slice(idx1, idx2 + 1);
-      } else {
-        polyline = fullRoadPolyline.slice(idx2, idx1 + 1).slice().reverse();
-      }
+      polyline = [
+        [fromStop.lat, fromStop.lng],
+        ...intermediateStops.map((s) => [s.lat, s.lng] as [number, number]),
+        [toStop.lat, toStop.lng],
+      ];
     }
+  } else {
+    polyline = [
+      [fromStop.lat, fromStop.lng],
+      ...intermediateStops.map((s) => [s.lat, s.lng] as [number, number]),
+      [toStop.lat, toStop.lng],
+    ];
   }
 
-  // Fallback: only if this route truly has no road geometry, connect the stops.
-  if (polyline.length < 2) {
-    polyline = [[fromStop.lat, fromStop.lng], ...intermediateStops.map((s) => [s.lat, s.lng] as [number, number]), [toStop.lat, toStop.lng]];
-  }
-
+  const rideKm = Math.max(
+    0.4,
+    calculatePolylineKm(polyline) || calculateDistanceKm(fromStop.lat, fromStop.lng, toStop.lat, toStop.lng) * 1.15
+  );
   const speed = MODE_SPEEDS[route.category] || 24;
-  const runningTimeMinutes = (totalDistKm / speed) * 60;
-  const dwellTimeMinutes = intermediateStops.length * (route.category === 'BRT' ? 0.5 : 0.7);
+  const runningTimeMinutes = (rideKm / speed) * 60;
+  const dwellTimeMinutes = intermediateStops.length * (route.category === 'BRT' ? 0.5 : 0.65);
   const waitTime = MODE_WAIT_TIMES[route.category] || 4.0;
   const totalDurationMinutes = Math.max(3, Math.round(waitTime + runningTimeMinutes + dwellTimeMinutes));
+  const farePKR = calculateTransitFarePKR(route, startIndex, endIndex, rideKm);
 
-  let farePKR = typeof route.fare === 'number' ? route.fare : route.fare.min;
-  if (typeof route.fare === 'object' && totalDistKm > 15) {
-    farePKR = route.fare.max;
-  }
-
-  const instruction = `Board ${route.code} at ${fromStop.name} towards ${toStop.name} (${intermediateStops.length + 1} stops).`;
+  const stopsCount = Math.abs(endIndex - startIndex);
+  const stationSuffix = route.category === 'BRT' ? ' BRT Station' : '';
+  const instruction =
+    route.category === 'BRT'
+      ? `Board ${route.code} at ${fromStop.name}${stationSuffix} and alight at ${toStop.name}${stationSuffix} (${stopsCount} station${stopsCount > 1 ? 's' : ''}, Rs ${farePKR}).`
+      : `Take ${route.code} from ${fromStop.name} to ${toStop.name} (${stopsCount} stop${stopsCount > 1 ? 's' : ''}, Rs ${farePKR}).`;
   const urduInstruction = `${fromStop.urduName} سے ${route.code} لیں اور ${toStop.urduName} اتریں۔`;
 
   return {
@@ -176,7 +211,7 @@ function buildTransitLeg(
     fromStop,
     toStop,
     intermediateStops,
-    distanceMeters: Math.round(totalDistKm * 1000),
+    distanceMeters: Math.round(rideKm * 1000),
     durationMinutes: totalDurationMinutes,
     farePKR,
     instruction,
@@ -185,45 +220,43 @@ function buildTransitLeg(
   };
 }
 
-function buildWalkLeg(fromStop: TransitStop, toStop: TransitStop): TripLeg {
+function buildAccessLeg(fromStop: TransitStop, toStop: TransitStop, isBRTStation = false): TripLeg {
   const distMeters = calculateDistanceMeters(fromStop.lat, fromStop.lng, toStop.lat, toStop.lng);
-  const durationMinutes = Math.max(1, Math.round((distMeters / 1000 / MODE_SPEEDS.WALK) * 60));
-
+  const stationNote = isBRTStation ? ' (BRT Station)' : '';
+  if (distMeters <= MAX_WALK_METERS) {
+    const durationMinutes = Math.max(1, Math.round((distMeters / 1000 / MODE_SPEEDS.WALK) * 60));
+    return {
+      mode: 'WALK',
+      color: '#64748b',
+      fromStop,
+      toStop,
+      intermediateStops: [],
+      distanceMeters: distMeters,
+      durationMinutes,
+      farePKR: 0,
+      instruction: `Walk ${distMeters}m (~${durationMinutes} min) from ${fromStop.name} to ${toStop.name}${stationNote}.`,
+      urduInstruction: `${fromStop.urduName} سے ${toStop.urduName} تک پیدل چلیں۔`,
+      polyline: [
+        [fromStop.lat, fromStop.lng],
+        [toStop.lat, toStop.lng],
+      ],
+    };
+  }
+  const distKm = distMeters / 1000;
+  const durationMinutes = Math.max(4, Math.round(MODE_WAIT_TIMES.BYKEA + (distKm / MODE_SPEEDS.BYKEA) * 60));
+  const farePKR = calculateBykeaFarePKR(distKm);
   return {
-    mode: 'WALK',
-    color: '#64748b',
+    mode: 'BYKEA',
+    color: '#059669',
+    vehicleType: 'Bykea / Ride',
     fromStop,
     toStop,
     intermediateStops: [],
     distanceMeters: distMeters,
     durationMinutes,
-    farePKR: 0,
-    instruction: `Walk ${distMeters}m from ${fromStop.name} to ${toStop.name}.`,
-    urduInstruction: `${fromStop.urduName} سے ${toStop.urduName} تک پیدل چلیں۔`,
-    polyline: [
-      [fromStop.lat, fromStop.lng],
-      [toStop.lat, toStop.lng],
-    ],
-  };
-}
-
-function buildBykeaLeg(fromStop: TransitStop, toStop: TransitStop): TripLeg {
-  const distKm = calculateDistanceKm(fromStop.lat, fromStop.lng, toStop.lat, toStop.lng);
-  const durationMinutes = Math.max(4, Math.round(MODE_WAIT_TIMES.BYKEA + (distKm / MODE_SPEEDS.BYKEA) * 60));
-  const farePKR = Math.round(50 + distKm * 20);
-
-  return {
-    mode: 'BYKEA',
-    color: '#059669',
-    vehicleType: 'Ride Link',
-    fromStop,
-    toStop,
-    intermediateStops: [],
-    distanceMeters: Math.round(distKm * 1000),
-    durationMinutes,
     farePKR,
-    instruction: `Connect from ${fromStop.name} to ${toStop.name} (${distKm.toFixed(1)} km).`,
-    urduInstruction: `${fromStop.urduName} سے ${toStop.urduName} تک رابطہ کریں۔`,
+    instruction: `Take Bykea / Ride (${distKm.toFixed(1)} km, ~Rs ${farePKR}) from ${fromStop.name} to ${toStop.name}${stationNote}.`,
+    urduInstruction: `${fromStop.urduName} سے ${toStop.urduName} تک بائیکیا لیں۔`,
     polyline: [
       [fromStop.lat, fromStop.lng],
       [toStop.lat, toStop.lng],
@@ -238,22 +271,23 @@ function generateBadges(legs: TripLeg[]): TripPlan['summaryBadges'] {
 
     if (leg.mode === 'BRT') {
       icon = 'brt';
-      label = `🟢 ${leg.routeCode || 'BRT'}`;
+      label = leg.routeCode || 'Green Line';
     } else if (leg.mode === 'WALK') {
       icon = 'walk';
-      label = `🚶 Walk`;
+      label = `Walk ${leg.distanceMeters}m`;
     } else if (leg.mode === 'BYKEA') {
       icon = 'bykea';
-      label = `🏍️ Ride`;
+      label = `Bykea ${(leg.distanceMeters / 1000).toFixed(1)}km`;
     } else {
       icon = 'bus';
-      label = `🚌 ${leg.routeCode || 'Bus'}`;
+      label = leg.routeCode || 'Bus';
     }
 
     return {
       mode: leg.mode,
       label,
       duration: leg.durationMinutes,
+      farePKR: leg.farePKR,
       color: leg.color,
       icon,
     };
@@ -271,7 +305,8 @@ function createTripPlan(
   const totalDurationMinutes = legs.reduce((acc, l) => acc + l.durationMinutes, 0);
   const totalFarePKR = legs.reduce((acc, l) => acc + l.farePKR, 0);
   const totalDistanceKm = Number((legs.reduce((acc, l) => acc + l.distanceMeters, 0) / 1000).toFixed(1));
-  const transferCount = legs.filter((l) => l.mode !== 'WALK').length - 1;
+  const transitLegs = legs.filter((l) => l.mode !== 'WALK' && l.mode !== 'BYKEA');
+  const transferCount = Math.max(0, transitLegs.length - 1);
   const modes = Array.from(new Set(legs.map((l) => l.mode)));
 
   return {
@@ -283,232 +318,164 @@ function createTripPlan(
     totalDurationMinutes,
     totalFarePKR,
     totalDistanceKm,
-    transferCount: Math.max(0, transferCount),
+    transferCount,
     modes,
     legs,
     summaryBadges: generateBadges(legs),
   };
 }
 
-// ==========================================
-// CORE FASTEST MULTIMODAL ROUTING ENGINE
-// ==========================================
-export function planJourney(
-  originStopId: string,
-  destStopId: string
+export function planJourneyBetweenPoints(
+  origin: JourneyEndpoint,
+  dest: JourneyEndpoint
 ): TripPlan[] {
-  const origin = getStop(originStopId);
-  const dest = getStop(destStopId);
-
-  if (!origin || !dest) return [];
-  if (originStopId === destStopId) return [];
-
-  const plans: TripPlan[] = [];
-  const candidateRoutes = ROUTES;
+  const originPointStop = endpointToStop(origin);
+  const destPointStop = endpointToStop(dest);
   const directDistance = calculateDistanceMeters(origin.lat, origin.lng, dest.lat, dest.lng);
 
-  // 0. Close-Distance Connections (Direct Walk and Quick Link)
-  if (directDistance <= 2200) {
-    if (directDistance <= 1500) {
-      plans.push(
-        createTripPlan(
-          'plan-direct-walk',
-          `Direct Walk (${directDistance}m)`,
-          'پیدل راستہ',
-          directDistance <= 800 ? 'FASTEST' : 'RECOMMENDED',
-          'تیز ترین (پیدل)',
-          [buildWalkLeg(origin, dest)]
-        )
-      );
-    }
-    plans.push(
-      createTripPlan(
-        'plan-direct-link',
-        `Direct Ride Connection (${(directDistance / 1000).toFixed(1)} km)`,
-        'براہِ راست لنک / رائیڈ',
-        directDistance <= 800 ? 'RECOMMENDED' : 'FASTEST',
-        'تیز ترین',
-        [buildBykeaLeg(origin, dest)]
-      )
-    );
-    if (directDistance <= 600) {
-      return plans;
-    }
-  }
+  if (directDistance < 30) return [];
 
-  // 1. Direct Transit Routes on a single vehicle (Bidirectional)
-  for (const route of candidateRoutes) {
-    const fromIdx = route.stops.indexOf(originStopId);
-    const toIdx = route.stops.indexOf(destStopId);
-    if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
-      const leg = buildTransitLeg(route, origin, dest, fromIdx, toIdx);
+  const plans: TripPlan[] = [];
+
+  // 0. Short-distance Walk option (<= 1200m)
+  if (directDistance <= 1200) {
+    const walkLeg = buildAccessLeg(originPointStop, destPointStop);
+    if (walkLeg.mode === 'WALK') {
       plans.push(
         createTripPlan(
-          `plan-direct-${route.id}-${fromIdx}-${toIdx}`,
-          `Direct ${route.code} Route`,
-          `براہِ راست ${route.code}`,
+          `plan-walk-${origin.id}-${dest.id}`,
+          `Walk to ${dest.name}`,
+          `${dest.name} تک پیدل چلیں`,
           'DIRECT',
-          'براہِ راست',
-          [leg]
+          'براہ راست',
+          [walkLeg]
         )
       );
     }
   }
 
-  // 2. Direct with Walk at Origin or Destination (Adaptive radius up to 1600m)
-  const nearbyOrigins = findNearbyStops(origin.lat, origin.lng, 1600);
-  const nearbyDests = findNearbyStops(dest.lat, dest.lng, 1600);
+  // Candidate stops near origin and destination (adaptive radius; fallback to closest 5)
+  let nearbyOrigin = findNearbyStops(origin.lat, origin.lng, 2500).slice(0, 10);
+  if (nearbyOrigin.length === 0) nearbyOrigin = findClosestStops(origin.lat, origin.lng, 5);
 
-  for (const { stop: nOrigin, distanceMeters: origDist } of nearbyOrigins) {
-    // Sanity: Boarding stop must not be further from destination than origin is + 300m
-    if (calculateDistanceMeters(nOrigin.lat, nOrigin.lng, dest.lat, dest.lng) > directDistance + 300) {
-      continue;
+  let nearbyDest = findNearbyStops(dest.lat, dest.lng, 2500).slice(0, 10);
+  if (nearbyDest.length === 0) nearbyDest = findClosestStops(dest.lat, dest.lng, 5);
+
+  const buildDirectPlansForPair = (
+    startStop: TransitStop,
+    endStop: TransitStop,
+    initDist: number,
+    endDist: number
+  ) => {
+    if (startStop.id === endStop.id) return;
+    for (const route of ROUTES) {
+      const fromIdx = route.stops.indexOf(startStop.id);
+      const toIdx = route.stops.indexOf(endStop.id);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) continue;
+
+      const legs: TripLeg[] = [];
+      if (initDist > 60) {
+        legs.push(buildAccessLeg(originPointStop, startStop, Boolean(route.category === 'BRT' || startStop.isBRTStation)));
+      }
+      const transitLeg = buildTransitLeg(route, startStop, endStop, fromIdx, toIdx);
+      legs.push(transitLeg);
+      if (endDist > 60) {
+        legs.push(buildAccessLeg(endStop, destPointStop, Boolean(route.category === 'BRT' || endStop.isBRTStation)));
+      }
+
+      // Skip absurdly long access/egress vs ride when a real ride exists
+      if (directDistance > 1500 && initDist + endDist > directDistance * 1.45) continue;
+
+      plans.push(
+        createTripPlan(
+          `plan-direct-${route.id}-${startStop.id}-${endStop.id}`,
+          `${route.code} (${startStop.name} → ${endStop.name})`,
+          `${route.code} (${startStop.urduName} تا ${endStop.urduName})`,
+          'DIRECT',
+          'براہ راست',
+          legs
+        )
+      );
     }
+  };
 
-    for (const { stop: nDest, distanceMeters: destDist } of nearbyDests) {
-      // Sanity: Transit drop-off must move rider significantly closer to destination!
-      const distFromDropToDest = calculateDistanceMeters(nDest.lat, nDest.lng, dest.lat, dest.lng);
-      if (distFromDropToDest >= directDistance * 0.8) {
-        continue;
-      }
-
-      for (const route of candidateRoutes) {
-        const fromIdx = route.stops.indexOf(nOrigin.id);
-        const toIdx = route.stops.indexOf(nDest.id);
-        if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
-          const transitLeg = buildTransitLeg(route, nOrigin, nDest, fromIdx, toIdx);
-
-          // Detour Sanity: Reject oversized detours for short trips
-          const totalDist = origDist + transitLeg.distanceMeters + destDist;
-          if (directDistance < 3000 && totalDist > directDistance * 2.0) {
-            continue;
-          }
-
-          const legs: TripLeg[] = [];
-          if (origDist > 80) {
-            legs.push(
-              origDist <= 1000
-                ? buildWalkLeg(origin, nOrigin)
-                : buildBykeaLeg(origin, nOrigin)
-            );
-          }
-          legs.push(transitLeg);
-          if (destDist > 80) {
-            legs.push(
-              destDist <= 1000
-                ? buildWalkLeg(nDest, dest)
-                : buildBykeaLeg(nDest, dest)
-            );
-          }
-
-          let title = `Via ${route.code}`;
-          if (route.category === 'BRT') {
-            title = `Green Line BRT (${nOrigin.name} ➔ ${nDest.name})`;
-          } else {
-            title = `${route.code} (${nOrigin.name} ➔ ${nDest.name})`;
-          }
-
-          plans.push(
-            createTripPlan(
-              `plan-near-${route.id}-${nOrigin.id}-${nDest.id}`,
-              title,
-              `${route.code}`,
-              'RECOMMENDED',
-              'تجویز کردہ',
-              legs
-            )
-          );
-        }
-      }
+  // 1. Direct routes across nearby origin/destination stop pairs
+  for (const { stop: startStop, distanceMeters: d1 } of nearbyOrigin.slice(0, 8)) {
+    for (const { stop: endStop, distanceMeters: d2 } of nearbyDest.slice(0, 8)) {
+      buildDirectPlansForPair(startStop, endStop, d1, d2);
     }
   }
 
-  // 3. 2-leg Multimodal Transit Transfers (Only for medium-to-long trips > 2.5km)
-  if (directDistance > 2500) {
-    const topOrigins = nearbyOrigins.slice(0, 3).map((o) => o.stop);
-    const topDests = nearbyDests.slice(0, 3).map((d) => d.stop);
+  // 2. 1-Transfer routes (combines feeders with Green Line BRT, Red Bus, EV Bus, Coaches)
+  const topOrigins = nearbyOrigin.slice(0, 5);
+  const topDests = nearbyDest.slice(0, 5);
 
-    for (const startStop of topOrigins) {
-      if (calculateDistanceMeters(startStop.lat, startStop.lng, dest.lat, dest.lng) > directDistance + 300) {
-        continue;
-      }
+  for (const { stop: startStop, distanceMeters: initDist } of topOrigins) {
+    for (const route1 of ROUTES) {
+      const idx1 = route1.stops.indexOf(startStop.id);
+      if (idx1 === -1) continue;
 
-      for (const route1 of candidateRoutes) {
-        const idx1 = route1.stops.indexOf(startStop.id);
-        if (idx1 === -1) continue;
+      for (let t = 0; t < route1.stops.length; t++) {
+        if (t === idx1) continue;
+        const transferStop1 = getStop(route1.stops[t]);
+        if (!transferStop1) continue;
 
-        for (let t = 0; t < route1.stops.length; t++) {
-          if (t === idx1) continue;
-          const transferStopId = route1.stops[t];
-          const transferStop = getStop(transferStopId);
-          if (!transferStop) continue;
+        const remDist = calculateDistanceMeters(transferStop1.lat, transferStop1.lng, dest.lat, dest.lng);
+        if (remDist > directDistance * 1.15 + 600) continue;
 
-          // Transfer stop must be moving in destination direction
-          if (calculateDistanceMeters(transferStop.lat, transferStop.lng, dest.lat, dest.lng) > directDistance * 1.1) {
-            continue;
-          }
+        const transferNearby = findNearbyStops(transferStop1.lat, transferStop1.lng, 450);
 
-          const transferNearby = findNearbyStops(transferStop.lat, transferStop.lng, 500);
+        for (const { stop: transferStop2, distanceMeters: tWalkDist } of transferNearby) {
+          for (const route2 of ROUTES) {
+            if (route1.id === route2.id) continue;
+            const idx2 = route2.stops.indexOf(transferStop2.id);
+            if (idx2 === -1) continue;
 
-          for (const { stop: t2Stop, distanceMeters: tWalkDist } of transferNearby) {
-            for (const route2 of candidateRoutes) {
-              if (route1.id === route2.id) continue;
-              const idx2 = route2.stops.indexOf(t2Stop.id);
-              if (idx2 === -1) continue;
+            // Never transfer onto route2 if route1 already goes within 900m of destination
+            const r1NearDest = route1.stops.some((sid) => {
+              const s = getStop(sid);
+              return s ? calculateDistanceMeters(s.lat, s.lng, dest.lat, dest.lng) <= 900 : false;
+            });
+            if (r1NearDest) continue;
 
-              for (const endStop of topDests) {
-                const destIdx = route2.stops.indexOf(endStop.id);
-                if (destIdx !== -1 && destIdx !== idx2) {
-                  // End stop must be closer to destination than transfer was
-                  if (calculateDistanceMeters(endStop.lat, endStop.lng, dest.lat, dest.lng) >= directDistance * 0.8) {
-                    continue;
-                  }
+            // Never transfer from route1 if route2 already starts within 900m of origin
+            const r2NearOrigin = route2.stops.some((sid) => {
+              const s = getStop(sid);
+              return s ? calculateDistanceMeters(s.lat, s.lng, origin.lat, origin.lng) <= 900 : false;
+            });
+            if (r2NearOrigin) continue;
 
-                  const legs: TripLeg[] = [];
-                  const initWalk = calculateDistanceMeters(origin.lat, origin.lng, startStop.lat, startStop.lng);
-                  if (initWalk > 80) {
-                    legs.push(
-                      initWalk <= 1000
-                        ? buildWalkLeg(origin, startStop)
-                        : buildBykeaLeg(origin, startStop)
-                    );
-                  }
+            for (const { stop: endStop, distanceMeters: endDist } of topDests) {
+              const destIdx = route2.stops.indexOf(endStop.id);
+              if (destIdx === -1 || destIdx === idx2) continue;
+              if (calculateDistanceMeters(endStop.lat, endStop.lng, dest.lat, dest.lng) >= remDist + 400) continue;
 
-                  legs.push(buildTransitLeg(route1, startStop, transferStop, idx1, t));
-
-                  if (tWalkDist > 80) {
-                    legs.push(buildWalkLeg(transferStop, t2Stop));
-                  }
-
-                  legs.push(buildTransitLeg(route2, t2Stop, endStop, idx2, destIdx));
-
-                  const finalWalk = calculateDistanceMeters(endStop.lat, endStop.lng, dest.lat, dest.lng);
-                  if (finalWalk > 80) {
-                    legs.push(
-                      finalWalk <= 1000
-                        ? buildWalkLeg(endStop, dest)
-                        : buildBykeaLeg(endStop, dest)
-                    );
-                  }
-
-                  // Detour check for transfer
-                  const totalDistMeters = legs.reduce((acc, l) => acc + l.distanceMeters, 0);
-                  if (directDistance < 5000 && totalDistMeters > directDistance * 2.2) {
-                    continue;
-                  }
-
-                  plans.push(
-                    createTripPlan(
-                      `plan-transfer-${route1.id}-${route2.id}-${transferStop.id}`,
-                      `${route1.code} ➔ ${route2.code}`,
-                      `${route1.code} ➔ ${route2.code}`,
-                      'RECOMMENDED',
-                      'تجویز کردہ',
-                      legs
-                    )
-                  );
-                }
+              const legs: TripLeg[] = [];
+              if (initDist > 60) {
+                legs.push(buildAccessLeg(originPointStop, startStop, route1.category === 'BRT'));
               }
+              legs.push(buildTransitLeg(route1, startStop, transferStop1, idx1, t));
+              if (tWalkDist > 60) {
+                legs.push(buildAccessLeg(transferStop1, transferStop2, route2.category === 'BRT'));
+              }
+              legs.push(buildTransitLeg(route2, transferStop2, endStop, idx2, destIdx));
+              if (endDist > 60) {
+                legs.push(buildAccessLeg(endStop, destPointStop, route2.category === 'BRT'));
+              }
+
+              const totalDistM = legs.reduce((acc, l) => acc + l.distanceMeters, 0);
+              if (totalDistM > directDistance * 2.3 + 1500) continue;
+
+              plans.push(
+                createTripPlan(
+                  `plan-xfer-${route1.id}-${route2.id}-${transferStop1.id}-${startStop.id}-${endStop.id}`,
+                  `${route1.code} → ${route2.code}`,
+                  `${route1.code} ← ${route2.code}`,
+                  'RECOMMENDED',
+                  'تجویز کردہ',
+                  legs
+                )
+              );
             }
           }
         }
@@ -516,59 +483,130 @@ export function planJourney(
     }
   }
 
-  // 4. Bykea First-Mile / Last-Mile Fallback for long-distance origin gaps
-  if (directDistance > 3000) {
-    const closestToOrigin = findClosestStop(origin.lat, origin.lng);
-    if (closestToOrigin.distanceMeters > 1200) {
-      const hubStop = closestToOrigin.stop;
-      const bykeaLeg = buildBykeaLeg(origin, hubStop);
-
-      for (const route of candidateRoutes) {
-        const fromIdx = route.stops.indexOf(hubStop.id);
-        const toIdx = route.stops.indexOf(dest.id);
-        if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
-          const transitLeg = buildTransitLeg(route, hubStop, dest, fromIdx, toIdx);
-          plans.push(
-            createTripPlan(
-              `plan-bykea-${hubStop.id}-${route.id}`,
-              `Ride Feeder + ${route.code}`,
-              `رائیڈ + ${route.code}`,
-              'RECOMMENDED',
-              'تجویز کردہ',
-              [bykeaLeg, transitLeg]
-            )
-          );
-        }
-      }
+  // Fallback if still empty (very remote edge): closest stop to closest stop or direct Bykea
+  if (plans.length === 0) {
+    const fallbackStart = nearbyOrigin[0].stop;
+    const fallbackEnd = nearbyDest[0].stop;
+    if (fallbackStart.id !== fallbackEnd.id) {
+      buildDirectPlansForPair(fallbackStart, fallbackEnd, nearbyOrigin[0].distanceMeters, nearbyDest[0].distanceMeters);
+    }
+    if (plans.length === 0) {
+      const rideLeg = buildAccessLeg(originPointStop, destPointStop);
+      plans.push(
+        createTripPlan(
+          `plan-fallback-${origin.id}-${dest.id}`,
+          `${rideLeg.mode === 'WALK' ? 'Walk' : 'Bykea Direct'} to ${dest.name}`,
+          `${dest.name} تک سفر`,
+          'RECOMMENDED',
+          'تجویز کردہ',
+          [rideLeg]
+        )
+      );
     }
   }
 
-  // Deduplicate: Keep fastest plan for each route combination
-  const bestPlanByTransitRoutes = new Map<string, TripPlan>();
-
+  // Deduplicate by transit route sequence, keeping fastest & cheapest candidate per route chain
+  const bestByChain = new Map<string, TripPlan>();
   for (const plan of plans) {
-    const transitModesAndRoutes = plan.legs
+    const transitKey = plan.legs
       .filter((l) => l.mode !== 'WALK')
-      .map((l) => `${l.routeCode || l.mode}`)
-      .join(' + ');
+      .map((l) => (l.mode === 'BYKEA' ? 'BYKEA' : `${l.routeId}:${l.fromStop.id}-${l.toStop.id}`))
+      .join('|') || 'WALK_ONLY';
+    // Group by route codes so we keep best stop boarding pair per route option
+    const routeChainKey =
+      plan.legs
+        .filter((l) => l.mode !== 'WALK' && l.mode !== 'BYKEA')
+        .map((l) => l.routeCode || l.mode)
+        .join('→') || transitKey;
 
-    const key = transitModesAndRoutes || 'WALK_ONLY';
-    const existing = bestPlanByTransitRoutes.get(key);
-    if (!existing || plan.totalDurationMinutes < existing.totalDurationMinutes) {
-      bestPlanByTransitRoutes.set(key, plan);
+    const existing = bestByChain.get(routeChainKey);
+    if (
+      !existing ||
+      plan.totalDurationMinutes < existing.totalDurationMinutes ||
+      (plan.totalDurationMinutes === existing.totalDurationMinutes && plan.totalFarePKR < existing.totalFarePKR)
+    ) {
+      bestByChain.set(routeChainKey, plan);
     }
   }
 
-  const uniquePlans = Array.from(bestPlanByTransitRoutes.values());
+  const rawCandidates = Array.from(bestByChain.values());
+  // Remove strictly dominated plans (slower AND more expensive AND >= transfers than another plan)
+  const candidates = rawCandidates.filter((b) => {
+    return !rawCandidates.some(
+      (a) =>
+        a.id !== b.id &&
+        a.transferCount <= b.transferCount &&
+        a.totalDurationMinutes <= b.totalDurationMinutes &&
+        a.totalFarePKR <= b.totalFarePKR &&
+        (a.totalDurationMinutes < b.totalDurationMinutes ||
+          a.totalFarePKR < b.totalFarePKR ||
+          a.transferCount < b.transferCount)
+    );
+  });
+  if (candidates.length === 0) return [];
 
-  // STRICT SORT: Fastest transit route first (duration ascending)
-  uniquePlans.sort((a, b) => a.totalDurationMinutes - b.totalDurationMinutes);
+  // Identify Fastest and Cheapest
+  const sortedByFastest = [...candidates].sort((a, b) => {
+    if (a.totalDurationMinutes !== b.totalDurationMinutes) return a.totalDurationMinutes - b.totalDurationMinutes;
+    if (a.transferCount !== b.transferCount) return a.transferCount - b.transferCount;
+    return a.totalFarePKR - b.totalFarePKR;
+  });
 
-  // Mark the #1 fastest plan
-  if (uniquePlans.length > 0) {
-    uniquePlans[0].tag = 'FASTEST';
-    uniquePlans[0].tagUrdu = 'تیز ترین';
+  const sortedByCheapest = [...candidates].sort((a, b) => {
+    if (a.totalFarePKR !== b.totalFarePKR) return a.totalFarePKR - b.totalFarePKR;
+    if (a.totalDurationMinutes !== b.totalDurationMinutes) return a.totalDurationMinutes - b.totalDurationMinutes;
+    return a.transferCount - b.transferCount;
+  });
+
+  const fastest = sortedByFastest[0];
+  const cheapest = sortedByCheapest[0];
+  const isSamePlan = fastest.id === cheapest.id;
+
+  const finalResults: TripPlan[] = [];
+  const usedIds = new Set<string>();
+
+  if (isSamePlan) {
+    fastest.tag = 'FASTEST_AND_CHEAPEST';
+    fastest.tagUrdu = 'تیز ترین اور سستا ترین';
+    fastest.isFastest = true;
+    fastest.isCheapest = true;
+    finalResults.push(fastest);
+    usedIds.add(fastest.id);
+  } else {
+    fastest.tag = 'FASTEST';
+    fastest.tagUrdu = 'تیز ترین';
+    fastest.isFastest = true;
+    finalResults.push(fastest);
+    usedIds.add(fastest.id);
+
+    cheapest.tag = 'CHEAPEST';
+    cheapest.tagUrdu = 'سستا ترین';
+    cheapest.isCheapest = true;
+    finalResults.push(cheapest);
+    usedIds.add(cheapest.id);
   }
 
-  return uniquePlans.slice(0, 5);
+  for (const p of sortedByFastest) {
+    if (finalResults.length >= 5) break;
+    if (!usedIds.has(p.id)) {
+      p.tag = p.transferCount === 0 ? 'DIRECT' : 'RECOMMENDED';
+      p.tagUrdu = p.transferCount === 0 ? 'براہ راست' : 'تجویز کردہ';
+      finalResults.push(p);
+      usedIds.add(p.id);
+    }
+  }
+
+  return finalResults;
+}
+
+// Backwards-compatible wrapper for stop-to-stop calls and unit tests
+export function planJourney(originStopId: string, destStopId: string): TripPlan[] {
+  const origin = getStop(originStopId);
+  const dest = getStop(destStopId);
+  if (!origin || !dest || origin.id === dest.id) return [];
+
+  return planJourneyBetweenPoints(
+    { id: origin.id, stopId: origin.id, name: origin.name, area: origin.area, lat: origin.lat, lng: origin.lng },
+    { id: dest.id, stopId: dest.id, name: dest.name, area: dest.area, lat: dest.lat, lng: dest.lng }
+  );
 }
